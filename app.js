@@ -1101,6 +1101,12 @@ app.action("manager_adjust_allowance", async ({ ack, body, client }) => {
             return;
         }
 
+        const currentYear = new Date().getFullYear();
+        const yearOptions = [currentYear, currentYear + 1].map((year) => ({
+            text: { type: "plain_text", text: String(year) },
+            value: String(year),
+        }));
+
         await client.views.open({
             trigger_id: body.trigger_id,
             view: {
@@ -1133,10 +1139,24 @@ app.action("manager_adjust_allowance", async ({ ack, body, client }) => {
                     },
                     {
                         type: "input",
+                        block_id: "year",
+                        label: {
+                            type: "plain_text",
+                            text: "Year",
+                        },
+                        element: {
+                            type: "static_select",
+                            action_id: "year_value",
+                            options: yearOptions,
+                            initial_option: yearOptions[0],
+                        },
+                    },
+                    {
+                        type: "input",
                         block_id: "days",
                         label: {
                             type: "plain_text",
-                            text: "Available annual leave days for current year",
+                            text: "Available annual leave days for selected year",
                         },
                         element: {
                             type: "plain_text_input",
@@ -1163,13 +1183,15 @@ app.view("manager_adjust_allowance_form", async ({ ack, body, view, client }) =>
         }
 
         const currentYear = new Date().getFullYear();
-        await setUserAnnualLeaveAllowance(slackUserId, currentYear, days);
+        const selectedYear = Number(view.state.values.year?.year_value?.selected_option?.value);
+        const year = selectedYear === currentYear + 1 ? selectedYear : currentYear;
+        await setUserAnnualLeaveAllowance(slackUserId, year, days);
         const employeeName = await getSlackDisplayName(client, slackUserId);
 
         await notifyRequester(
             client,
             body.user.id,
-            `✅ Allowance updated for *${employeeName}* to *${days} day(s)* for *${currentYear}*.`,
+            `✅ Allowance updated for *${employeeName}* to *${days} day(s)* for *${year}*.`,
         );
 
         await publishHomeTab(client, body.user.id);

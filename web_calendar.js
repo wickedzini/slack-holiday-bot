@@ -422,8 +422,22 @@ async function getApprovedRequests() {
     return data || [];
 }
 
-async function buildDashboardData() {
-    const currentYear = new Date().getFullYear();
+// Years the dashboard can show: a few past years for history, plus next year for planning.
+function getDashboardYearRange() {
+    const todayYear = new Date().getFullYear();
+    return { todayYear, minYear: todayYear - 3, maxYear: todayYear + 1 };
+}
+
+function resolveDashboardYear(rawYear) {
+    const { todayYear, minYear, maxYear } = getDashboardYearRange();
+    const year = Number(rawYear);
+    if (!Number.isInteger(year) || year < minYear || year > maxYear) return todayYear;
+    return year;
+}
+
+async function buildDashboardData(year) {
+    const currentYear = year;
+    const { todayYear, minYear, maxYear } = getDashboardYearRange();
     const [globalAnnualLeaveDays, teamMembers, approvedRequests] = await Promise.all([
         getAnnualLeaveDaysLimit(),
         getTeamMembers(),
@@ -443,13 +457,16 @@ async function buildDashboardData() {
         "#9CB2F7",
     ];
 
+    // Only leave that overlaps the selected year
+    const yearRequests = approvedRequests.filter((r) => clipRequestToYear(r.start_date, r.end_date, currentYear));
+
     const memberSummaries = [];
     const memberColorMap = new Map();
 
     for (const [index, member] of teamMembers.entries()) {
         const allowanceOverride = await getUserAnnualLeaveAllowance(member.slack_user_id, currentYear);
         const annualLeaveDays = allowanceOverride ?? globalAnnualLeaveDays;
-        const memberRequests = approvedRequests.filter((r) => r.slack_user_id === member.slack_user_id);
+        const memberRequests = yearRequests.filter((r) => r.slack_user_id === member.slack_user_id);
 
         let usedWorkingDays = 0;
         for (const request of memberRequests) {
@@ -479,7 +496,7 @@ async function buildDashboardData() {
         });
     }
 
-    const events = approvedRequests.map((r) => ({
+    const events = yearRequests.map((r) => ({
         id: r.id,
         slackUserId: r.slack_user_id,
         employeeName: r.employee_name,
@@ -498,6 +515,9 @@ async function buildDashboardData() {
     return {
         generatedAt: new Date().toISOString(),
         currentYear,
+        todayYear,
+        minYear,
+        maxYear,
         totals: {
             teamMembers: memberSummaries.length,
             approvedRequests: events.length,
@@ -526,6 +546,10 @@ function renderHtml() {
     .header { display: flex; align-items: baseline; gap: 12px; padding-bottom: 4px; }
     .header-title { font-size: 18px; font-weight: 700; letter-spacing: -0.02em; }
     .header-sub { font-size: 12px; color: #999; font-weight: 500; }
+    .year-nav { display: inline-flex; align-items: center; gap: 4px; align-self: center; }
+    .year-btn { border: 1px solid #E0E0E0; background: #fff; color: #333; width: 26px; height: 26px; border-radius: 8px; font-size: 14px; font-weight: 700; cursor: pointer; font-family: inherit; line-height: 1; }
+    .year-btn:hover:not(:disabled) { background: #F5F5F5; }
+    .year-btn:disabled { color: #ccc; cursor: default; }
 
     .filter-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .chip { border: 1px solid #E0E0E0; border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; color: #333; background: #fff; cursor: pointer; line-height: 1; font-family: inherit; }
@@ -608,6 +632,10 @@ function renderHtml() {
   <div class="page">
     <div class="header">
       <span class="header-title" id="headerTitle">Team Leave</span>
+      <span class="year-nav">
+        <button class="year-btn" id="prevYear" title="Previous year" disabled>&lsaquo;</button>
+        <button class="year-btn" id="nextYear" title="Next year" disabled>&rsaquo;</button>
+      </span>
       <span class="header-sub" id="headerSub">Loading…</span>
     </div>
 
@@ -641,7 +669,7 @@ function renderHtml() {
     </div>
   </div>
   <script>
-    var state = { data: null, selectedMembers: new Set() };
+    var state = { data: null, selectedMembers: new Set(), loadToken: 0 };
 
     function getFilteredEvents() {
       if (!state.data) return [];
@@ -703,8 +731,10 @@ function renderHtml() {
 
     function jumpToToday() {
       var wrap = document.querySelector(".timeline-wrap");
+      if (!wrap) return;
       var el = document.getElementById("timeline-today");
-      if (!wrap || !el) return;
+      // Viewing another year: there is no "today" column, so go to its start
+      if (!el) { wrap.scrollTo({ left: 0, behavior: "smooth" }); return; }
       var wrapRect = wrap.getBoundingClientRect();
       var elRect = el.getBoundingClientRect();
       var target = wrap.scrollLeft + elRect.left - wrapRect.left - wrapRect.width / 2 + elRect.width / 2;
@@ -856,16 +886,61 @@ function renderHtml() {
       renderPeopleSection();
     }
 
-    async function boot() {
-      var response = await fetch("/api/dashboard-data");
-      var data = await response.json();
+    async function fetchDashboard(year) {
+      var url = "/api/dashboard-data" + (year ? "?year=" + encodeURIComponent(year) : "");
+      var response = await fetch(url, { credentials: "same-origin" });
+      // Expired session redirects to the login page, which is HTML, not JSON
+      if (response.redirected || !response.ok) throw new Error("Dashboard request failed: " + response.status);
+      return response.json();
+    }
+
+    function updateYearNav() {
+      var data = state.data;
+      document.getElementById("prevYear").disabled = !data || data.currentYear <= data.minYear;
+      document.getElementById("nextYear").disabled = !data || data.currentYear >= data.maxYear;
+    }
+
+    function applyData(data) {
       state.data = data;
       document.getElementById("headerTitle").textContent = "Team Leave \u00b7 " + data.currentYear;
       document.getElementById("headerSub").textContent = data.members.length + " members";
-      document.getElementById("resetFilters").addEventListener("click", function () { state.selectedMembers = new Set(); renderAll(); });
-      document.getElementById("jumpToday").addEventListener("click", jumpToToday);
+      // Keep the selected year in the address bar so refresh stays on it
+      var url = new URL(window.location.href);
+      if (data.currentYear === data.todayYear) url.searchParams.delete("year");
+      else url.searchParams.set("year", data.currentYear);
+      window.history.replaceState(null, "", url.toString());
+      updateYearNav();
       renderAll();
       window.requestAnimationFrame(jumpToToday);
+    }
+
+    async function changeYear(delta) {
+      if (!state.data) return;
+      var token = ++state.loadToken;
+      var targetYear = state.data.currentYear + delta;
+      document.getElementById("prevYear").disabled = true;
+      document.getElementById("nextYear").disabled = true;
+      document.getElementById("headerSub").textContent = "Loading " + targetYear + "\u2026";
+      try {
+        var data = await fetchDashboard(targetYear);
+        if (token !== state.loadToken) return; // a newer click won
+        applyData(data);
+      } catch (err) {
+        console.error(err);
+        if (token !== state.loadToken) return;
+        document.getElementById("headerSub").textContent = "Could not load " + targetYear + " \u2014 refresh the page";
+        updateYearNav();
+      }
+    }
+
+    async function boot() {
+      var requestedYear = new URL(window.location.href).searchParams.get("year");
+      var data = await fetchDashboard(requestedYear);
+      document.getElementById("resetFilters").addEventListener("click", function () { state.selectedMembers = new Set(); renderAll(); });
+      document.getElementById("jumpToday").addEventListener("click", jumpToToday);
+      document.getElementById("prevYear").addEventListener("click", function () { changeYear(-1); });
+      document.getElementById("nextYear").addEventListener("click", function () { changeYear(1); });
+      applyData(data);
     }
 
     boot().catch(function (err) {
@@ -877,9 +952,10 @@ function renderHtml() {
 </html>`;
 }
 
-async function handleApiDashboardData(res, session) {
+async function handleApiDashboardData(req, res, session) {
     try {
-        const payload = await buildDashboardData();
+        const url = new URL(req.url, "http://localhost");
+        const payload = await buildDashboardData(resolveDashboardYear(url.searchParams.get("year")));
         payload.isManager = session ? session.isManager : true;
         payload.currentUserId = session ? session.userId : null;
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
@@ -924,7 +1000,7 @@ module.exports = function attachWebCalendar(router) {
     router.get("/api/dashboard-data", async (req, res) => {
         const session = requireSession(req, res);
         if (!session) return;
-        await handleApiDashboardData(res, session);
+        await handleApiDashboardData(req, res, session);
     });
 
     router.get(["/", "/calendar"], (req, res) => {
